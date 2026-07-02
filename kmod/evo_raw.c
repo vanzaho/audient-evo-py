@@ -48,20 +48,30 @@
 #define EU56_WVALUE 0x0000
 #define EU56_WINDEX 0x3800
 
+#define EVO_CS_MIXER 1
+#define MU60_WINDEX 0x3C00
+#define MX_WVALUE(cn) ((EVO_CS_MIXER << 8) | (cn))
+#define EVO4_MIXER_INPUTS 6
+#define EVO4_MIXER_OUTPUTS 2
+#define EVO4_MIXER_CHANNELS (EVO4_MIXER_INPUTS * EVO4_MIXER_OUTPUTS)
+#define EVO_MIXER_DB_MIN (-128)
+#define EVO_MIXER_DB_MAX 6
+
 #define EVO_DB_TO_RAW(db) ((s16)((db) * 256))
 #define EVO_RAW_TO_DB(raw) DIV_ROUND_CLOSEST((int)(raw), 256)
 
-static const DECLARE_TLV_DB_SCALE(evo_vol_tlv, -9600, 100, 0);
-static const DECLARE_TLV_DB_SCALE(evo_gain_tlv, -800, 100, 0);
-
 // EVO4 Specific
-
 #define EVO4_VOL_DB_MIN (-96)
 #define EVO4_VOL_DB_MAX 0
 #define EVO4_GAIN_DB_MIN (-8)
 #define EVO4_GAIN_DB_MAX 50
 #define EVO4_DIRECT_MONITOR_MIN 0
 #define EVO4_DIRECT_MONITOR_MAX 100
+
+// Values in centibells
+static const DECLARE_TLV_DB_SCALE(evo_vol_tlv, EVO4_VOL_DB_MIN * 100, 100, 0);
+static const DECLARE_TLV_DB_SCALE(evo_gain_tlv, EVO4_GAIN_DB_MIN * 100, 100, 0);
+static const DECLARE_TLV_DB_SCALE(evo_mixer_tlv, EVO_MIXER_DB_MIN * 100, 100, 0);
 
 static const struct evo_model {
     __u16 pid;
@@ -138,6 +148,23 @@ static const struct evo_int_ctl_config evo_db_ctl_configs[] = {
     },
 };
 
+// TODO: remove old grouping by individual channnels
+// static const char *evo4_mixer_names[EVO4_MIXER_CHANNELS] = {
+//     "Mix Mic 1 - Out L",     "Mix Mic 1 - Out R",     "Mix Mic 2 - Out L",
+//     "Mix Mic 2 - Out R",     "Mix PCM 1-2 L - Out L", "Mix PCM 1-2 L - Out R",
+//     "Mix PCM 1-2 R - Out L", "Mix PCM 1-2 R - Out R", "Mix PCM 3-4 L - Out L",
+//     "Mix PCM 3-4 L - Out R", "Mix PCM 3-4 R - Out L", "Mix PCM 3-4 R - Out R",
+// };
+
+static const char *evo4_mixer_names[EVO4_MIXER_INPUTS] = {
+    "Mix Mic 1 Playback Volume",
+    "Mix Mic 2 Playback Volume",
+    "Mix PCM 1-2 L Playback Volume",
+    "Mix PCM 1-2 R Playback Volume",
+    "Mix PCM 3-4 L Playback Volume",
+    "Mix PCM 3-4 R Playback Volume",
+};
+
 struct evo_device {
     struct usb_device *udev;
     struct miscdevice misc;
@@ -150,6 +177,7 @@ struct evo_device {
         bool bool_switches[ARRAY_SIZE(evo_bool_ctl_configs)];
         int db_ranges[ARRAY_SIZE(evo_db_ctl_configs)];
         int direct_monitor;
+        int mixer[EVO4_MIXER_CHANNELS];
     } cache;
 };
 
@@ -375,6 +403,46 @@ static int evo4_direct_monitor_put(struct snd_kcontrol *k, struct snd_ctl_elem_v
     return 1;
 }
 
+static int evo4_mixer_info(struct snd_kcontrol *k, struct snd_ctl_elem_info *u)
+{
+    u->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
+    u->count = 2;
+    u->value.integer.min = EVO_MIXER_DB_MIN;
+    u->value.integer.max = EVO_MIXER_DB_MAX;
+    u->value.integer.step = 1;
+    return 0;
+}
+
+static int evo4_mixer_get(struct snd_kcontrol *k, struct snd_ctl_elem_value *v)
+{
+    struct evo_device *dev = snd_kcontrol_chip(k);
+    int base_cn = k->private_value * EVO4_MIXER_OUTPUTS;
+    for (int channel = 0; channel < EVO4_MIXER_OUTPUTS; channel++)
+        v->value.integer.value[channel] = dev->cache.mixer[base_cn + channel];
+    return 0;
+}
+
+static int evo4_mixer_put(struct snd_kcontrol *k, struct snd_ctl_elem_value *v)
+{
+    struct evo_device *dev = snd_kcontrol_chip(k);
+    int base_cn = k->private_value * EVO4_MIXER_OUTPUTS;
+    int changed = 0, ret;
+
+    for (int channel = 0; channel < EVO4_MIXER_OUTPUTS; channel++) {
+        int cn = base_cn + channel;
+        int db = clamp_t(int, v->value.integer.value[channel], EVO_MIXER_DB_MIN, EVO_MIXER_DB_MAX);
+        if (db == dev->cache.mixer[cn])
+            continue;
+        ret = evo_send_s16(dev, MX_WVALUE(cn), MU60_WINDEX, EVO_DB_TO_RAW(db));
+
+        if (ret < 0)
+            return ret;
+        dev->cache.mixer[cn] = db;
+        changed = 1;
+    }
+    return changed;
+}
+
 static long evo_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
     struct evo_device *dev = file->private_data;
@@ -477,8 +545,8 @@ static int evo_probe(struct usb_interface *intf, const struct usb_device_id *id)
     }
 
     // [ALSA] Create logical Sound Card
-    // TODO: -1 means "first free slot"; pass string instead NULL for stable hw:<NAME>
-    err = snd_card_new(&intf->dev, -1, NULL, THIS_MODULE, 0, &dev->card);
+    // TODO: figure out proper name for the card (maybe keep dev->name??)
+    err = snd_card_new(&intf->dev, -1, dev->name, THIS_MODULE, 0, &dev->card);
     if (err < 0)
         goto err_misc;
 
@@ -538,8 +606,7 @@ static int evo_probe(struct usb_interface *intf, const struct usb_device_id *id)
         .name = "Direct Monitor Playback Volume",
         .info = evo4_direct_monitor_info,
         .get = evo4_direct_monitor_get,
-        .put = evo4_direct_monitor_put
-    };
+        .put = evo4_direct_monitor_put};
 
     err = snd_ctl_add(dev->card, snd_ctl_new1(&evo4_direct_monitor_ctl, dev));
     if (err < 0)
@@ -548,6 +615,32 @@ static int evo_probe(struct usb_interface *intf, const struct usb_device_id *id)
     if (evo_recv_s16(dev, EU56_WVALUE, EU56_WINDEX, &raw) == 0)
         dev->cache.direct_monitor = DIV_ROUND_CLOSEST(raw * 100, 127);
 
+    // [ALSA] Register Mixer control
+    struct snd_kcontrol_new evo_mixer_ctl = {
+        .iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+        .access = SNDRV_CTL_ELEM_ACCESS_READWRITE | SNDRV_CTL_ELEM_ACCESS_TLV_READ,
+        .info = evo4_mixer_info,
+        .get = evo4_mixer_get,
+        .put = evo4_mixer_put,
+        .tlv.p = evo_mixer_tlv,
+    };
+
+    for (int row = 0; row < EVO4_MIXER_CHANNELS; row++) {
+        evo_mixer_ctl.name = evo4_mixer_names[row];
+        evo_mixer_ctl.private_value = row;
+        err = snd_ctl_add(dev->card, snd_ctl_new1(&evo_mixer_ctl, dev));
+        if (err < 0)
+            goto err_snd;
+
+    }
+    for (int cn = 0; cn < EVO4_MIXER_CHANNELS; cn++) {
+        // TODO: by default, pass Output 1|2 to mixer output at 0 dB
+        int db = (cn == 4 || cn == 7) ? 0 : EVO_MIXER_DB_MIN;
+        evo_send_s16(dev, MX_WVALUE(cn), MU60_WINDEX, EVO_DB_TO_RAW(db));
+        // INFO: Best-effort cache write (even if send fails, so that intended value can be
+        // recovered)
+        dev->cache.mixer[cn] = db;
+    }
 
     err = snd_card_register(dev->card);
     if (err < 0)
