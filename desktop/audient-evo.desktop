@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Audient EVO
+GenericName=Audio Interface Control
+Comment=Control Audient EVO 4/8 volume, gain, 48V and loopback mixer
+Exec=@BIN@
+Icon=audient-evo
+Terminal=false
+Categories=AudioVideo;Audio;Mixer;
+Keywords=audient;evo;audio;mixer;gain;
+StartupWMClass=audient-evo

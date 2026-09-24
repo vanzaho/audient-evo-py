@@ -12,13 +12,15 @@ requires-python = ">=3.10"
 [project.scripts]
 evoctl = "evoctl:main"
 evotui = "evotui:main"
+evoqt = "evoqt:main"
 
 [project.optional-dependencies]
 dev = ["pytest"]
 audio-test = ["numpy", "sounddevice"]
+gui = ["PyQt6"]
 
 [tool.setuptools]
-py-modules = ["evoctl", "evotui"]
+py-modules = ["evoctl", "evotui", "evoqt"]
 packages = ["evo"]
 
 [tool.ruff]
