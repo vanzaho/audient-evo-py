@@ -50,6 +50,20 @@ python -m pip install -e .[dev]
 python -m pip install -e .[dev,audio-test]  # audio tests only
 ```
 
+### GUI evoqt
+
+Qt frontend with the same controls as `evotui`. Adds "Audient EVO" to the app menu:
+
+```bash
+./desktop/install.sh     # user install into ~/.local; apt-installs python3-pyqt6 if missing
+./desktop/uninstall.sh
+```
+
+Needs `/dev/evo*` access (`dialout` group). Without hardware: `python3 evoqt.py --demo`.
+
+Tray icon: click to show/hide, menu for output mute and Quit. Closing the window keeps it in
+the tray. `evoqt --hidden` starts in the tray.
+
 ### Kernel module
 
 Builds and installs kernel module, adds udev rule loads the module.
@@ -104,6 +118,7 @@ evoctl --device evo4 --help
 evoctl --device evo8 --help
 evoctl --device evo8 set volume -20  # when multiple devices connected
 evotui                             # TUI
+evoqt                              # GUI
 ```
 
 Use `--device evo4` or `--device evo8` when more than one EVO is connected.
