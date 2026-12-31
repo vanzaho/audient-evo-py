@@ -10,6 +10,7 @@
  */
 
 #include <linux/fs.h>
+#include <linux/kref.h>
 #include <linux/miscdevice.h>
 #include <linux/module.h>
 #include <linux/slab.h>
@@ -44,17 +45,39 @@ struct evo_ctrl_xfer {
 /* ioctl number: type='E' (0x45), nr=0, read+write, size of struct */
 #define EVO_CTRL_TRANSFER _IOWR('E', 0, struct evo_ctrl_xfer)
 
+/*
+ * Refcounted: one reference belongs to the bound USB interface, and one to each
+ * open file. The struct must outlive disconnect while any file is still open.
+ */
 struct evo_device {
+  struct kref kref;
   struct usb_device *udev;
   struct miscdevice misc;
   struct mutex lock;
   char name[8]; /* "evo4" or "evo8" */
 };
 
+static void evo_free(struct kref *kref) {
+  kfree(container_of(kref, struct evo_device, kref));
+}
+
 static int evo_open(struct inode *inode, struct file *file) {
   struct evo_device *dev =
       container_of(file->private_data, struct evo_device, misc);
+
+  /*
+   * misc_open() calls us with misc_mtx held and misc_deregister() takes the
+   * same mutex, so the interface's reference is still held here.
+   */
+  kref_get(&dev->kref);
   file->private_data = dev;
+  return 0;
+}
+
+static int evo_release(struct inode *inode, struct file *file) {
+  struct evo_device *dev = file->private_data;
+
+  kref_put(&dev->kref, evo_free);
   return 0;
 }
 
@@ -125,6 +148,7 @@ static long evo_ioctl(struct file *file, unsigned int cmd, unsigned long arg) {
 static const struct file_operations evo_fops = {
     .owner = THIS_MODULE,
     .open = evo_open,
+    .release = evo_release,
     .unlocked_ioctl = evo_ioctl,
 };
 
@@ -160,6 +184,7 @@ static int evo_probe(struct usb_interface *intf,
   if (!dev)
     return -ENOMEM;
 
+  kref_init(&dev->kref);
   mutex_init(&dev->lock);
   strscpy(dev->name, name, sizeof(dev->name));
   dev->udev = usb_get_dev(udev);
@@ -186,14 +211,17 @@ static void evo_disconnect(struct usb_interface *intf) {
   if (!dev)
     return;
 
-  mutex_lock(&dev->lock);
+  /* No new opens after this returns; existing files keep their reference */
   misc_deregister(&dev->misc);
+
+  /* Wait for an in-flight transfer, then make later ioctls return -ENODEV */
+  mutex_lock(&dev->lock);
   usb_put_dev(dev->udev);
   dev->udev = NULL;
   mutex_unlock(&dev->lock);
 
   dev_info(&intf->dev, "Audient %s raw control disconnected\n", dev->name);
-  kfree(dev);
+  kref_put(&dev->kref, evo_free);
 }
 
 static const struct usb_device_id evo_id_table[] = {

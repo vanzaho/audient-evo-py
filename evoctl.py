@@ -2,7 +2,7 @@ import argparse
 import errno
 import sys
 from evo import config as cfg
-from evo.controller import EVOController
+from evo.controller import EVOController, LOOPBACK_SOURCES
 from evo.devices import DEVICES, detect_devices
 
 
@@ -68,6 +68,13 @@ def parse_args(spec, argv=None):
     load_p = sparser.add_parser("load", help="Load and apply config from file.")
     load_p.add_argument("path", nargs="?", default=None, help=f"Default: {cf}.")
 
+    if spec.name == "evo8":
+        loop_p = sparser.add_parser("loopback", help="Show or set what USB inputs 5+6 record.")
+        loop_p.add_argument(
+            "source", nargs="?", choices=list(LOOPBACK_SOURCES), default=None,
+            help="Omit to show the current source. Factory setting: output5_6.",
+        )
+
     # Mixer
     mixer_p = sparser.add_parser("mixer", aliases=["m"], help="Mixer matrix config.")
     mixer_sp = mixer_p.add_subparsers(dest="mixer_section", required=True)
@@ -124,7 +131,7 @@ def parse_args(spec, argv=None):
 
     args = parser.parse_args(argv)
 
-    if args.action in ("status", "save", "load", "mixer", "m"):
+    if args.action in ("status", "save", "load", "mixer", "m", "loopback"):
         return args
 
     if args.action in ("set", "s"):
@@ -297,6 +304,14 @@ def _run(args, evo: EVOController):
                 f"pan_l={args.pan_l:+.0f}, pan_r={args.pan_r:+.0f}"
             )
         cfg.save_mixer_state(spec.name, state)
+
+    elif args.action == "loopback":
+        if args.source:
+            evo.set_loopback(args.source)
+        name, raw = evo.get_loopback()
+        if args.source and name != args.source:
+            raise RuntimeError(f"device did not accept {args.source} (reads back {raw})")
+        print(f"[{'SET' if args.source else 'GET'}] Loopback source: {name or 'unknown'}  (raw={raw})")
 
     elif args.action == "save":
         from evo.config import save

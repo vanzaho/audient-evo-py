@@ -7,6 +7,7 @@ from evo.controller import (
     EVOController,
     _MIXER_DB_MIN,
     _MIXER_DB_MAX,
+    LOOPBACK_SOURCES,
 )
 from evo.devices import DeviceSpec, detect_devices, DEVICES
 from evo import config as cfg
@@ -133,6 +134,8 @@ class EvoTUI:
         self._mixer_section = 0
         self._mixer_param = len(self._all_mixer_sections[0][3]) - 1
         self._mixer_state = cfg.default_mixer_state(self.spec)
+        self._mixer_live = False  # mixer state was read from the device
+        self._loopback = None  # (source name or None, raw sources), EVO 8 only
 
         self._max_pan = max(
             sum(1 for s in sec[3] if s[0].startswith("pan")) for sec in self._all_mixer_sections
@@ -159,6 +162,7 @@ class EvoTUI:
 
         self._config_dir = cfg._device_dir(self.spec.name)
         self._load_mixer_state()
+        self._read_device_mixer()
         self._sync()
 
     # -- state --
@@ -249,6 +253,8 @@ class EvoTUI:
         ]
         if self.spec.num_output_pairs > 1:
             set_hints.append(("m", " mix", C_CYAN))
+        if self._loopback:
+            set_hints.append(("r", " loopback in", C_YELLOW))
         return nav_hints, set_hints
 
     def _draw_help_footer(self, scr, row, cx, nav_hints, set_hints):
@@ -329,6 +335,53 @@ class EvoTUI:
             return
         if data is not None:
             self._mixer_state = data
+
+    def _read_device_mixer(self):
+        """Replace the saved mixer state with the device's own, where it can be read."""
+        if self.spec.name != "evo8":
+            return
+        try:
+            self._loopback = self.evo.get_loopback()
+            matrix = self.evo.read_mixer()
+        except OSError as e:
+            self._mixer_live = False
+            self._set_status(f"Can't read mixer, showing saved levels: {e}", err=True)
+            return
+        if matrix is None:
+            return
+        to_pan = EVOController._lr_db_to_pan
+        for mix in range(self.spec.num_output_pairs):
+            state = cfg.flat_mixer_output_state(self._mixer_state, self.spec, mix)
+            gains = [to_pan(*row[mix * 2 : mix * 2 + 2]) for row in matrix]
+            off = _MIXER_DB_MIN
+            for i in range(self.spec.num_inputs):
+                vol, pan = gains[i]
+                sec = state[f"input{i + 1}"]
+                sec["volume"] = vol
+                if vol > off:  # a muted route has no pan to read: keep the saved one
+                    sec["pan"] = pan
+            for pair in range(cfg.num_mixer_output_sources(self.spec)):
+                (vol_l, pan_l), (vol_r, pan_r) = gains[self.spec.num_inputs + pair * 2 :][:2]
+                sec = state[cfg.output_key(pair)]
+                sec["volume"] = max(vol_l, vol_r)
+                if vol_l > off:
+                    sec["pan_l"] = pan_l
+                if vol_r > off:
+                    sec["pan_r"] = pan_r
+        self._mixer_live = True
+
+    def _next_loopback(self):
+        names = list(LOOPBACK_SOURCES)
+        cur = self._loopback[0] if self._loopback else None
+        name = names[(names.index(cur) + 1) % len(names)] if cur else names[0]
+        try:
+            self.evo.set_loopback(name)
+            self._loopback = self.evo.get_loopback()
+        except OSError as e:
+            self._set_status(f"Error: {e}", err=True)
+            return
+        if self._loopback[0] != name:
+            self._set_status(f"EVO ignored loopback source {name}", err=True)
 
     def _save_mixer_state(self):
         cfg.save_mixer_state(self.spec.name, self._mixer_state)
@@ -433,6 +486,7 @@ class EvoTUI:
                     cfg.load_and_apply(self.evo, path)
                     self._sync()
                     self._load_mixer_state()
+                    self._read_device_mixer()
                     self._set_status(f"Loaded {ARROW_L} {path.name}")
                 except Exception as e:
                     self._set_status(f"Load error: {e}", err=True)
@@ -448,6 +502,8 @@ class EvoTUI:
                 name = self._file_input.strip()
                 if name:
                     try:
+                        if self._mixer_live:
+                            self._save_mixer_state()
                         cfg.save(self.evo, self._config_dir / (name + ".json"))
                         self._set_status(f"Saved {ARROW_R} {name}.json")
                     except Exception as e:
@@ -716,6 +772,25 @@ class EvoTUI:
 
         self._box_bot(scr, row, cx, siw)
 
+    def _draw_loopback_in(self, scr, row, cx):
+        """List what USB capture 5+6 can record, marking the current source."""
+        siw = self._mixer_section_iw
+        self._box_top(scr, row, cx, "LOOPBACK IN", iw=siw)
+        name, raw = self._loopback
+        lines = []
+        for src in LOOPBACK_SOURCES:
+            label = ("OUT " if src.startswith("output") else "MIX ") + src[-3:].replace("_", "|")
+            lines.append((src == name, label + (" (LOOP)" if src == "output5_6" else "")))
+        if name is None:
+            lines.append((True, "other " + ",".join(map(str, raw))))
+        for i in range(self._mixer_section_h - 2):
+            self._box_side(scr, row + 1 + i, cx, siw)
+            if i < len(lines):
+                cur, label = lines[i]
+                attr = curses.color_pair(C_YELLOW) | curses.A_BOLD if cur else curses.A_DIM
+                self._safe(scr, row + 1 + i, cx + 2, (ARROW_R if cur else " ") + " " + label, attr)
+        self._box_bot(scr, row + self._mixer_section_h - 1, cx, siw)
+
     # -- file picker dialog --
 
     def _draw_file_picker(self, scr):
@@ -966,6 +1041,8 @@ class EvoTUI:
             for i in range(len(row_sections)):
                 self._draw_mixer_section(scr, row, cx + i * sec_ow, flat_idx)
                 flat_idx += 1
+            if self._loopback:
+                self._draw_loopback_in(scr, row, cx + len(row_sections) * sec_ow)
             row += self._mixer_section_h + 1
 
         return row
@@ -1070,6 +1147,8 @@ class EvoTUI:
             self._select_mixer_section(self._mixer_section_at((r - 1) % num_rows, c))
         elif key == ord("m") and self.spec.num_output_pairs > 1:
             self._mix_output = (self._mix_output + 1) % self.spec.num_output_pairs
+        elif key == ord("r") and self._loopback:
+            self._next_loopback()
         elif key == ord(" "):
             self._mixer_param = (self._mixer_param + 1) % n_params
         else:
@@ -1126,6 +1205,8 @@ class EvoTUI:
                 self._enter_load_mode()
             elif key == 9:  # Tab
                 self._window = "mixer" if self._window == "controls" else "controls"
+                if self._window == "mixer":
+                    self._read_device_mixer()  # pick up changes made elsewhere
                 self.num_buf = ""
             elif key == curses.KEY_RESIZE:
                 scr.clear()
@@ -1173,6 +1254,7 @@ class DemoController:
         )
         if spec.has_monitor:
             self._state["monitor"] = 50
+        self._loopback = "output5_6"
 
     def __enter__(self):
         return self
@@ -1220,6 +1302,15 @@ class DemoController:
 
     def set_mixer_crosspoint(self, cn, db):
         pass
+
+    def read_mixer(self):
+        return None
+
+    def get_loopback(self):
+        return self._loopback, LOOPBACK_SOURCES[self._loopback]
+
+    def set_loopback(self, source):
+        self._loopback = source
 
 
 def main():
