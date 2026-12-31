@@ -38,6 +38,22 @@ _CS_MIXER = 1  # Mixer Control selector (UAC2 standard for MU)
 _MIXER_DB_MIN = -128.0  # 0x8000 = silence
 _MIXER_DB_MAX = 6.0  # 0x0600 (Windows app limit)
 
+# Routing Unit 51 (EVO 8): one byte per USB capture channel (0-5) naming its source.
+# Sources 0-5 are analog inputs, 6-11 are USB playback channels 1-6. Found and
+# verified on EVO 8 firmware 1.4c by https://github.com/wh01s17/evo8-linux (MIT).
+# 12-15 are the MU60 mixes, from a USB capture of Audient's Windows app.
+# Capture 5+6 ignores analog inputs. Playback pairs are tapped before the mixer.
+_XU51 = 0x3300  # (EntityID=51 << 8) | Interface=0
+_CS_ROUTE = 6
+_LOOPBACK_CAPTURE = (4, 5)  # capture channels 5+6
+LOOPBACK_SOURCES = {
+    "output1_2": (6, 7),
+    "output3_4": (8, 9),
+    "output5_6": (10, 11),  # factory setting
+    "mix1_2": (12, 13),  # "Master Mix" in Audient's app
+    "mix3_4": (14, 15),  # "Artist Mix" in Audient's app
+}
+
 
 def _db_to_usb(db: float) -> int:
     """Convert dB to UAC2 16-bit signed (1/256 dB steps)."""
@@ -229,6 +245,32 @@ class EVOController:
             data = raw.to_bytes(2, "little")
             kmod.set_cur(fd, wValue=self._EU56_WVALUE, wIndex=self._EU56_WINDEX, data=data)
 
+    # --- Loopback source (Routing Unit 51, EVO 8) ---
+
+    def _require_loopback_route(self) -> None:
+        if self.spec.name != "evo8":
+            raise RuntimeError(f"{self.spec.display_name} has no known loopback source control")
+
+    def get_loopback(self) -> tuple[str | None, tuple[int, ...]]:
+        """Get (source name, raw source per channel) for USB capture 5+6.
+        The name is None for a source this tool doesn't know.
+        """
+        self._require_loopback_route()
+        with self._device() as fd:
+            raw = tuple(
+                kmod.get_cur(fd, wValue=(_CS_ROUTE << 8) | ch, wIndex=_XU51, length=1)[0]
+                for ch in _LOOPBACK_CAPTURE
+            )
+        return next((n for n, pair in LOOPBACK_SOURCES.items() if pair == raw), None), raw
+
+    def set_loopback(self, source: str) -> None:
+        """Choose what USB capture 5+6 records. source: a LOOPBACK_SOURCES key."""
+        self._require_loopback_route()
+        pair = LOOPBACK_SOURCES[source]
+        with self._device() as fd:
+            for ch, src in zip(_LOOPBACK_CAPTURE, pair):
+                kmod.set_cur(fd, wValue=(_CS_ROUTE << 8) | ch, wIndex=_XU51, data=bytes([src]))
+
     # --- Full device status ---
 
     def get_status_raw(self) -> bytes:
@@ -371,6 +413,37 @@ class EVOController:
         with self._device() as fd:
             data = kmod.get_cur(fd, wValue=(_CS_MIXER << 8) | cn, wIndex=_MU60, length=2)
             return _usb_to_db(int.from_bytes(data[:2], "little", signed=True))
+
+    def read_mixer(self) -> list[list[float]] | None:
+        """Read every MU60 gain in dB as [input][output].
+        None on EVO 4, whose MU60 is write-only. EVO 8 answers (firmware 1.4c).
+        """
+        if self.spec.name != "evo8":
+            return None
+        n = self._mixer_outputs
+        with self._device() as fd:
+            flat = [
+                _usb_to_db(
+                    int.from_bytes(
+                        kmod.get_cur(fd, wValue=(_CS_MIXER << 8) | cn, wIndex=_MU60, length=2)[:2],
+                        "little",
+                    )
+                )
+                for cn in range(self._mixer_max_cn)
+            ]
+        return [flat[i : i + n] for i in range(0, len(flat), n)]
+
+    @staticmethod
+    def _lr_db_to_pan(l_db: float, r_db: float) -> tuple[float, float]:
+        """Inverse of _pan_to_lr_db: (left_dB, right_dB) to (volume_dB, pan)."""
+        if max(l_db, r_db) <= _MIXER_DB_MIN + 1:
+            return (_MIXER_DB_MIN, 0.0)
+        off = _MIXER_DB_MIN + 1
+        l_lin = 10 ** (l_db / 20) if l_db > off else 0.0
+        r_lin = 10 ** (r_db / 20) if r_db > off else 0.0
+        volume = 20 * math.log10(math.hypot(l_lin, r_lin))
+        pan = math.atan2(r_lin, l_lin) / (math.pi / 2) * 200.0 - 100.0
+        return (min(_MIXER_DB_MAX, round(volume, 1)), float(round(pan)))
 
     @staticmethod
     def _pan_to_lr_db(volume_db: float, pan: float) -> tuple[float, float]:
